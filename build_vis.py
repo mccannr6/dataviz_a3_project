@@ -7,14 +7,40 @@ alt.data_transformers.disable_max_rows()
 df = pd.read_csv("data/co2_pop_gdp.csv")
 
 # cleaning
+# shorter usa label for the chart
+df["Entity"] = df["Entity"].replace({"United States": "USA"})
+
+# the 8 sectors with shorter labels, largest worldwide first
+SECTORS = {
+    "Electricity and heat": "Electricity & heat",
+    "Transport": "Transport",
+    "Manufacturing and construction": "Manufacturing & construction",
+    "Buildings": "Buildings",
+    "Industry": "Industry",
+    "Aviation and shipping": "Aviation & shipping",
+    "Other fuel combustion": "Other fuel combustion",
+    "Fugitive emissions": "Fugitive emissions",
+}
+SECTOR_LABELS = list(SECTORS.values())
+
+# country years with zero total emissions have no shares
+shares = df[df["Fossil emissions"] > 0].rename(columns=SECTORS)
+
+# missing sectors stay missing and are not filled with 0
+shares[SECTOR_LABELS] = shares[SECTOR_LABELS].div(shares[SECTOR_LABELS].sum(axis=1), axis=0) * 100
+
+shares = shares[["Entity", "Year"] + SECTOR_LABELS].round(3)
+
+# 1990 shares for the reference tick, one row per country and sector, missing values are dropped so they get no tick
+shares_1990 = shares[shares.Year == 1990].melt(id_vars="Entity", value_vars=SECTOR_LABELS, var_name="Sector", value_name="Share 1990").dropna()
+shares_1990["key"] = shares_1990.Entity + "|" + shares_1990.Sector
+shares_1990 = shares_1990[["key", "Share 1990"]]
+
 # drop rows with no gdp or zero emissions per person
 df = df[df["GDP per capita"].notna() & (df["Fossil emissions per capita"] > 0)]
 
-# only keep what the panels use
+# only keep what panel A uses
 df = df[["Entity", "Year", "Region", "Population", "GDP per capita", "Fossil emissions", "Fossil emissions per capita"]]
-
-# shorter usa label for the chart
-df["Entity"] = df["Entity"].replace({"United States": "USA"})
 
 
 # style
@@ -24,9 +50,14 @@ GREY = "#b0b0b0"
 INK = "#191919"
 MUTED = "#666666"
 
-# panel size on the A4 page
+# panel A size on the A4 page
 WIDTH = 470
 HEIGHT = 300
+
+# size of each chart in panel B
+SMALL_WIDTH = 120
+SMALL_HEIGHT = 128
+COLUMNS = 3
 
 # bubble scale total fossil co2 in tonnes (china peaks at 11.9 billion)
 MAX_CO2 = 1.2e10
@@ -84,7 +115,7 @@ selected = alt.selection_point(name="selected", fields=["Entity"], toggle="event
 colour = alt.value(alt.expr(f"{COLOURS}[indexof(selected.Entity, datum.Entity)] || '{EXTRA}'"))
 
 
-# gdp vs fossil co2 per person
+# panel A - gdp vs fossil co2 per person
 x = alt.X("GDP per capita:Q", title="GDP per person (int-$, log scale)").scale(type="log", domain=[500, 150000], nice=False).axis(values=[1000, 10000, 100000], format="~s")
 
 # clamp pins the 11 values under 0.02 to the bottom 
@@ -131,13 +162,68 @@ footnote = alt.Chart(alt.InlineData(values=[{}])).mark_text(align="left", fontSi
 scatter = (points + ring + labels + footnote).add_params(year, search).properties(
     width=WIDTH,
     height=HEIGHT,
-    title=alt.Title(alt.expr("'Income and fossil CO₂ per person, ' + year_shown"), subtitle="Click a country to select it, cmd/ctrl + click to add more"),
+    title=alt.Title(alt.expr("'Income and fossil CO₂ per person, ' + year_shown"), subtitle="Click a country to select it, cmd/ctrl + click to add more", offset=25),  # lines the title up with panel B's
 )
 
+
+# panel B - sector fingerprint, one bullet chart per selected country
+sector_base = alt.Chart(shares)
+
+share_scale = alt.Scale(domain=[0, 100], nice=False)
+share_x = alt.X("Share:Q", title=None, scale=share_scale).axis(values=[0, 50, 100], labelExpr="datum.value + '%'", labelFlush=True)
+tick_x = alt.X("Share 1990:Q", title=None, scale=share_scale)
+sector_y = alt.Y("Sector:N", title=None, sort=SECTOR_LABELS).axis(ticks=False, domain=False, labelLimit=200, labelPadding=6)
+
+# invisible full width bars, so small, zero and missing shares can still be hovered
+hover = sector_base.mark_bar(opacity=0).encode(
+    x=alt.value(0),
+    x2=alt.value(SMALL_WIDTH),
+    y=sector_y,
+    tooltip=[
+        alt.Tooltip("Entity:N", title="Country"),
+        alt.Tooltip("Sector:N", title="Source"),
+        alt.Tooltip("Year:Q"),
+        alt.Tooltip("share_text:N", title="Share of fossil CO₂"),
+        alt.Tooltip("share_1990_text:N", title="Share in 1990"),
+    ],
+)
+
+bars = sector_base.transform_filter("isValid(datum.Share)").mark_bar(height=9).encode(x=share_x, y=sector_y, color=colour)
+
+ticks = sector_base.transform_filter("isValid(datum['Share 1990'])").mark_tick(orient="vertical", color=INK, thickness=2, height=14, opacity=1).encode(x=tick_x, y=sector_y)
+
+# tells a missing share apart from a share of 0
+no_data = sector_base.transform_filter("!isValid(datum.Share)").mark_text(align="left", dx=5, fontSize=9, color=MUTED).encode(x=alt.value(0), y=sector_y, text=alt.value("no data"))
+
+# hover goes last so it sits on top of the other marks
+panel = (bars + ticks + no_data + hover).properties(width=SMALL_WIDTH, height=SMALL_HEIGHT)
+
+# facet in the order the countries were selected
+fingerprint = panel.facet(
+    facet=alt.Facet("Entity:N", title=None, sort=alt.EncodingSortField("position", op="min")).header(labelFontSize=11, labelFontWeight="bold", labelColor=INK, labelAnchor="start", labelPadding=4),
+    columns=COLUMNS,
+    spacing={"row": 14, "column": 18},
+)
+
+# one row per sector for the selected countries in the selected year and 1990 share alongside
+fingerprint = fingerprint.transform_filter(selected).transform_filter(year == alt.datum.Year).transform_fold(SECTOR_LABELS, as_=["Sector", "Share"]).transform_calculate(
+    key="datum.Entity + '|' + datum.Sector",
+    position="indexof(selected.Entity, datum.Entity)",
+).transform_lookup(lookup="key", from_=alt.LookupData(shares_1990, key="key", fields=["Share 1990"])).transform_calculate(
+    share_text="isValid(datum.Share) ? format(datum.Share, '.1f') + '%' : 'no data'",
+    share_1990_text="isValid(datum['Share 1990']) ? format(datum['Share 1990'], '.1f') + '%' : 'no data'",
+).properties(
+    title=alt.Title(alt.expr("'Sector fingerprint: share of fossil CO₂ by source, ' + year_shown"), subtitle="Bar = selected year, black tick = 1990. No tick means there is no 1990 data.", offset=10),
+)
+
+
+# panel A on the left and panel B on the right
+page = alt.hconcat(scatter, fingerprint, spacing=36).resolve_legend(size="independent").properties(autosize=alt.AutoSizeParams(type="pad", resize=True))
+
 # save
-chart = scatter.configure(font="system-ui, sans-serif").configure_view(stroke=None).configure_title(anchor="start", fontSize=15, color=INK, subtitleColor=MUTED, subtitleFontSize=11).configure_axis(gridColor="#e7e7e7", domainColor="#c2c2c2", tickColor="#c2c2c2", labelColor=MUTED, titleColor=MUTED, titleFontWeight="normal").configure_legend(labelColor=MUTED, titleColor=MUTED, titleFontWeight="normal")
+chart = page.configure(font="system-ui, sans-serif").configure_view(stroke=None).configure_title(anchor="start", fontSize=15, color=INK, subtitleColor=MUTED, subtitleFontSize=11).configure_axis(gridColor="#e7e7e7", domainColor="#c2c2c2", tickColor="#c2c2c2", labelColor=MUTED, titleColor=MUTED, titleFontWeight="normal").configure_legend(labelColor=MUTED, titleColor=MUTED, titleFontWeight="normal")
 html = chart.to_html(embed_options={"actions": False})
-# css puts the slider under the chart with the search box to its right
+# css puts the slider under the panels with the search box to its right
 html = html.replace("</head>", "<style>body { font: 13px system-ui, sans-serif; } #vis.vega-embed { display: block; } .vega-bindings { display: flex; align-items: center; gap: 32px; }</style>\n</head>")
 with open("index.html", "w", encoding="utf-8") as f:
     f.write(html)
